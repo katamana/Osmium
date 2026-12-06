@@ -555,6 +555,10 @@ struct Host {
     int width = 0, height = 0, fps = 0;
     std::atomic<int> bitrate{0};
     std::atomic<int> encodesInFlight{0};
+    // [osmium-diag] temporary counters, dev branch only.
+    std::atomic<int> diagCap{0}, diagEnc{0}, diagSkip{0}, diagOut{0};
+    std::atomic<int64_t> diagLatSum{0}, diagLatMax{0};
+    uint64_t diagLastLog = 0;
     bool encoderUsesRelay = false;
     int routeAtEncode = 0;
     int pathBitrate = 0;
@@ -999,9 +1003,14 @@ bool Host::SetupEncoder() {
     }
     const auto create = [this, specification] {
         return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)specification, nullptr, nullptr,
-            [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
+            [](void* ctx, void* refcon, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
                 auto* host = static_cast<Host*>(ctx);
                 host->encodesInFlight.fetch_sub(1);
+                const int64_t lat = static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000) -
+                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(refcon));
+                if (sample) host->diagOut.fetch_add(1);
+                host->diagLatSum.fetch_add(lat);
+                for (int64_t m = host->diagLatMax.load(); lat > m && !host->diagLatMax.compare_exchange_weak(m, lat);) {}
                 if (result == noErr && sample) host->SendFrame(sample);
             }, this, &encoder) == noErr;
     };
@@ -1047,6 +1056,15 @@ void Host::OnSample(CMSampleBufferRef sample) {
         auto* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
         auto* status = (NSNumber*)info[SCStreamFrameInfoStatus];
         if (status && status.integerValue != SCFrameStatusComplete) return;
+    }
+    diagCap.fetch_add(1);
+    if (const auto nowMs = MobileTransport::NowMillis(); nowMs - diagLastLog >= 1000) {
+        const int out = diagOut.exchange(0);
+        const int64_t latSum = diagLatSum.exchange(0);
+        NSLog(@"[osmium-diag] cap=%d enc=%d skip=%d out=%d lat_avg=%.1fms lat_max=%.1fms inflight=%d %dx%d fps=%d kbps=%d",
+            diagCap.exchange(0), diagEnc.exchange(0), diagSkip.exchange(0), out, out ? latSum / 1000.0 / out : 0.0,
+            diagLatMax.exchange(0) / 1000.0, encodesInFlight.load(), width, height, fps, pathBitrate);
+        diagLastLog = nowMs;
     }
     CVPixelBufferRetain(image);
     if (lastImage) CVPixelBufferRelease(lastImage);
@@ -1143,7 +1161,10 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     const bool relay = route == static_cast<int>(TransportRoute::CloudRelay);
     if (relay != encoderUsesRelay) return; // Capture restarts with the new path's limits.
     // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is behind.
-    if (encodesInFlight.load() >= 2 && !forceKey.load()) return;
+    if (encodesInFlight.load() >= 2 && !forceKey.load()) {
+        diagSkip.fetch_add(1);
+        return;
+    }
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0))
         pts = CMTIME_IS_VALID(lastPts) ? CMTimeAdd(lastPts, CMTimeMake(1, fps)) : CMTimeMake(0, fps);
     lastPts = pts;
@@ -1193,8 +1214,9 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     }
     NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
     encodesInFlight.fetch_add(1);
-    if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
-            (__bridge CFDictionaryRef)options, nullptr, nullptr) != noErr) {
+    diagEnc.fetch_add(1);
+    if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps), (__bridge CFDictionaryRef)options,
+            reinterpret_cast<void*>(static_cast<uintptr_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)), nullptr) != noErr) {
         encodesInFlight.fetch_sub(1);
         status.store(-2);
         stop.store(true);
@@ -1431,6 +1453,9 @@ void Host::Process(const std::vector<uint8_t>& packet) {
     const auto* hdr = reinterpret_cast<const proto::AppPacketHeader*>(data);
     const auto type = static_cast<Type>(hdr->type);
     const size_t len = packet.size();
+    if (type == Type::InputMouseWheel)
+        NSLog(@"[osmium-diag] wheel recv len=%zu want=%zu flags=0x%x seq=%u lastAction=%u viewOnly=%d", len,
+            sizeof(proto::InputMouseWheelPayload), hdr->flags, hdr->reserved, lastAction, viewOnly ? 1 : 0);
     if (type == Type::AudioPing || type == Type::AudioControl || type == Type::ClientMicAudioFrame) {
         if (!isExtendedDisplay) ProcessAudio(transport, packet);
         return;
@@ -1558,7 +1583,10 @@ void Host::Process(const std::vector<uint8_t>& packet) {
     if (type == Type::InputKey || type == Type::InputMouseButton || type == Type::InputMouseWheel ||
         type == Type::InputUnicodeText) {
         if (hdr->flags & proto::kAppFlagHasActionSeq) {
-            if (lastAction != 0 && static_cast<int16_t>(hdr->reserved - lastAction) <= 0) return;
+            if (lastAction != 0 && static_cast<int16_t>(hdr->reserved - lastAction) <= 0) {
+                if (type == Type::InputMouseWheel) NSLog(@"[osmium-diag] wheel dropped as duplicate");
+                return;
+            }
             lastAction = hdr->reserved;
         }
     }
@@ -1594,6 +1622,8 @@ void Host::Process(const std::vector<uint8_t>& packet) {
         const int lines = wheelRemainderY / 120, columns = wheelRemainderX / 120;
         wheelRemainderY %= 120;
         wheelRemainderX %= 120;
+        NSLog(@"[osmium-diag] wheel inject dy=%d dx=%d lines=%d cols=%d postAccess=%d", wheel->deltaY, wheel->deltaX,
+            lines, columns, CGPreflightPostEventAccess() ? 1 : 0);
         if (lines || columns)
             Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, lines, -columns), true, true);
     } else if (type == Type::InputUnicodeText && len <= sizeof(*hdr) + 4096) {
