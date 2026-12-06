@@ -4161,7 +4161,37 @@ namespace
             double Avg() const { return count ? sum / count : 0.0; }
         };
 
+        // Frame-to-frame interval; gaps of 100 ms or more are idle screens, not pacing.
+        struct Gap
+        {
+            double sum = 0.0;
+            double sumSq = 0.0;
+            double max = 0.0;
+            uint32_t count = 0;
+            uint32_t over16 = 0;
+            void Add(uint64_t us)
+            {
+                if (us == 0 || us >= 100000) return;
+                const double ms = us / 1000.0;
+                sum += ms;
+                sumSq += ms * ms;
+                if (ms > max) max = ms;
+                if (ms >= 16.0) ++over16;
+                ++count;
+            }
+            double Avg() const { return count ? sum / count : 0.0; }
+            double Sd() const
+            {
+                if (count < 2) return 0.0;
+                const double mean = sum / count;
+                return std::sqrt(std::max(0.0, sumSq / count - mean * mean));
+            }
+        };
+
         Stage net, reasm, queue, render, total;
+        Gap sendGap, presentGap;
+        uint64_t prevSendUs = 0;
+        uint64_t prevDoneUs = 0;
         uint32_t frames = 0;
         uint32_t backlogFrames = 0;
 
@@ -4173,6 +4203,10 @@ namespace
             if (f.firstChunkUs && f.assembledUs >= f.firstChunkUs) reasm.Add((f.assembledUs - f.firstChunkUs) / 1000.0);
             if (f.assembledUs && popUs >= f.assembledUs) queue.Add((popUs - f.assembledUs) / 1000.0);
             if (doneUs >= popUs) render.Add((doneUs - popUs) / 1000.0);
+            if (prevSendUs && f.captureTimeUs > prevSendUs) sendGap.Add(f.captureTimeUs - prevSendUs);
+            if (prevDoneUs && doneUs > prevDoneUs) presentGap.Add(doneUs - prevDoneUs);
+            if (f.captureTimeUs) prevSendUs = f.captureTimeUs;
+            prevDoneUs = doneUs;
             if (hasOffset && f.captureTimeUs && f.firstChunkUs)
             {
                 const double sentUs = static_cast<double>(f.captureTimeUs) + static_cast<double>(offsetUs);
@@ -4184,13 +4218,20 @@ namespace
         std::string Flush()
         {
             if (frames == 0) return {};
-            char line[256];
+            char line[448];
             snprintf(line, sizeof(line),
                      "Lat ms avg/max  net %.1f/%.1f  asm %.1f/%.1f  queue %.1f/%.1f  dec+present %.1f/%.1f  "
-                     "send->present %.1f/%.1f  (%u fr, backlog %u)",
+                     "send->present %.1f/%.1f  (%u fr, backlog %u)  "
+                     "gap ms avg/sd/max/>=16  send %.1f/%.1f/%.1f/%u  present %.1f/%.1f/%.1f/%u",
                      net.Avg(), net.max, reasm.Avg(), reasm.max, queue.Avg(), queue.max, render.Avg(), render.max,
-                     total.Avg(), total.max, frames, backlogFrames);
+                     total.Avg(), total.max, frames, backlogFrames,
+                     sendGap.Avg(), sendGap.Sd(), sendGap.max, sendGap.over16,
+                     presentGap.Avg(), presentGap.Sd(), presentGap.max, presentGap.over16);
+            const uint64_t keepSendUs = prevSendUs;
+            const uint64_t keepDoneUs = prevDoneUs;
             *this = DiagVideoLatency{};
+            prevSendUs = keepSendUs;
+            prevDoneUs = keepDoneUs;
             return line;
         }
     };
