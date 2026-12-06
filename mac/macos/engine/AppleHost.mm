@@ -515,6 +515,8 @@ struct Host {
     bool hostHdrEnabled = false;
     bool hdrActive = false;
     bool hdrFallback = false;
+    bool lowLatencyActive = false;
+    bool lowLatencyFallback = false;
     proto::AuthRequestPayload profile;
     std::array<int, 256> keys;
     std::mutex gamepadMutex;
@@ -555,6 +557,7 @@ struct Host {
     int width = 0, height = 0, fps = 0;
     std::atomic<int> bitrate{0};
     std::atomic<int> encodesInFlight{0};
+    std::atomic<int> emptyOutputs{0};
     bool encoderUsesRelay = false;
     int routeAtEncode = 0;
     int pathBitrate = 0;
@@ -880,6 +883,12 @@ void Host::RunCapture() {
                         reconfigure = true;
                         break;
                     }
+                    // Rebuild without low-latency rate control if it keeps producing no frames.
+                    if (lowLatencyActive && emptyOutputs.load() >= 8) {
+                        lowLatencyFallback = true;
+                        reconfigure = true;
+                        break;
+                    }
                     if (auto* audio = audioTransport.load()) {
                         for (int i = 0; i < 8; ++i) {
                             if (audio->ReceiveEncrypted(packet, 0) != 1) break;
@@ -947,6 +956,7 @@ void Host::ResetEncoder() {
             encoder = nullptr;
         }
         encodesInFlight.store(0);
+        emptyOutputs.store(0);
         if (lastImage) {
             CVPixelBufferRelease(lastImage);
             lastImage = nullptr;
@@ -1006,6 +1016,8 @@ bool Host::SetupEncoder() {
             [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
                 auto* host = static_cast<Host*>(ctx);
                 host->encodesInFlight.fetch_sub(1);
+                if (sample) host->emptyOutputs.store(0);
+                else host->emptyOutputs.fetch_add(1);
                 if (result == noErr && sample) host->SendFrame(sample);
             }, this, &encoder) == noErr;
     };
@@ -1013,7 +1025,8 @@ bool Host::SetupEncoder() {
     const auto create = [&] {
         NSMutableDictionary* lowLatency = [specification mutableCopy];
         lowLatency[(__bridge NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
-        return open(lowLatency) || open(specification.count ? specification : nil);
+        lowLatencyActive = !lowLatencyFallback && open(lowLatency);
+        return lowLatencyActive || open(specification.count ? specification : nil);
     };
     const bool wantHdr = profile.enableHdr != 0 && hostHdrEnabled && !hdrFallback;
     const auto preferred = profile.codecPreference > 0 ? profile.codecPreference : config.codec;
