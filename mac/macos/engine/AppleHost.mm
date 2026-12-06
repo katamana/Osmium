@@ -513,6 +513,7 @@ struct Host {
     std::array<uint64_t, std::size(mouse)> lastClick{};
     std::array<CGPoint, std::size(mouse)> clickAt{};
     uint16_t lastAction = 0;
+    int wheelRemainderX = 0, wheelRemainderY = 0;
     uint64_t lastKeyRequest = 0;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     std::thread worker;
@@ -606,7 +607,7 @@ struct Host {
     void Key(uint16_t vk, bool down, bool extended = false);
     void Button(size_t i, bool down, CGPoint pos);
 
-    void Post(CGEventRef event, bool modifiers = true) const {
+    void Post(CGEventRef event, bool modifiers = true, bool hidTap = false) const {
         if (!event) return;
         CGEventFlags flags = 0;
         if (modifiers) for (int key : keys) {
@@ -621,7 +622,7 @@ struct Host {
         CGEventSetFlags(event, flags);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
         // The lock screen's password field ignores session-level events; inject at the HID level there.
-        CGEventPost(screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
+        CGEventPost(hidTap || screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
         CFRelease(event);
     }
     CGPoint Cursor() const {
@@ -1562,8 +1563,15 @@ void Host::Process(const std::vector<uint8_t>& packet) {
         Button(static_cast<size_t>(btn->button) - 1, btn->isDown != 0, Cursor());
     } else if (type == Type::InputMouseWheel && len == sizeof(proto::InputMouseWheelPayload)) {
         auto* wheel = reinterpret_cast<const proto::InputMouseWheelPayload*>(data);
-        Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 2,
-              static_cast<int>(wheel->deltaY) / 3, -static_cast<int>(wheel->deltaX) / 3));
+        // Deltas arrive in WHEEL_DELTA (120) units. Emit whole lines at the HID level like a physical
+        // wheel, which apps honor, and carry high-resolution remainders to the next notch.
+        wheelRemainderY += wheel->deltaY;
+        wheelRemainderX += wheel->deltaX;
+        const int lines = wheelRemainderY / 120, columns = wheelRemainderX / 120;
+        wheelRemainderY %= 120;
+        wheelRemainderX %= 120;
+        if (lines || columns)
+            Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, lines, -columns), true, true);
     } else if (type == Type::InputUnicodeText && len <= sizeof(*hdr) + 4096) {
         NSString* text = [[NSString alloc] initWithBytes:data + sizeof(*hdr) length:len - sizeof(*hdr)
             encoding:NSUTF8StringEncoding];
