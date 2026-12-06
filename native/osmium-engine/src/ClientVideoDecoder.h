@@ -86,7 +86,7 @@ namespace osmium
             size_t len,
             const OsmiumClientStats& statsSnapshot,
             double& outDecodeMs,
-            bool forceImmediatePresent = false);
+            bool newerFrameQueued = false);
 
         void UpdateOverlayStats(const OsmiumClientStats& statsSnapshot);
 
@@ -138,9 +138,8 @@ namespace osmium
         bool EnsureHdrIntermediate(int w, int h);
         bool InitQuadRenderer();
         bool EnsureDecoder(proto::VideoCodecId codecId, int width, int height, uint8_t colorFlags, bool isKeyFrame);
-        bool PresentD3D11Frame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats, bool forceImmediatePresent);
-        bool PresentSoftwareFrame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats,
-                                  bool forceImmediatePresent);
+        bool PresentD3D11Frame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats);
+        bool PresentSoftwareFrame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats);
         bool RenderHwSurfaceLocked(ID3D11Texture2D* srcTex, UINT subresource, int frameW, int frameH, bool srcHdr,
                                    bool fullRange, UINT syncInterval, const OsmiumClientStats* stats);
         bool RenderYuvShaderLocked(ID3D11Texture2D* srcTex, UINT subresource, const D3D11_TEXTURE2D_DESC& srcDesc,

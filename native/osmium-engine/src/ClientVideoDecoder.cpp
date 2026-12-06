@@ -1636,7 +1636,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         size_t len,
         const OsmiumClientStats& statsSnapshot,
         double& outDecodeMs,
-        bool forceImmediatePresent)
+        bool newerFrameQueued)
     {
         std::lock_guard<std::mutex> lock(m_RenderMutex);
         outDecodeMs = 0.0;
@@ -1739,6 +1739,11 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             outDecodeMs = static_cast<double>(NowMicros() - t0) / 1000.0;
             ResizeSwapChainIfNeeded(srcHdr);
 
+            // A newer frame is already queued. Decoding keeps the reference chain intact, but presenting this one
+            // would block on the swap chain (frame latency 1) until the next refresh and delay every later frame,
+            // so the backlog never drains when the host sends at or above the display rate.
+            if (newerFrameQueued) return true;
+
             if (m_Frame->format == AV_PIX_FMT_D3D11)
             {
                 if (m_DecodeOnSeparateGpu)
@@ -1747,7 +1752,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                     const int xferErr = av_hwframe_transfer_data(m_SwFrame, m_Frame, 0);
                     if (xferErr >= 0)
                     {
-                        if (!PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot, forceImmediatePresent))
+                        if (!PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot))
                         {
                             const uint32_t swFails = m_DiagPresentSwFails.fetch_add(1, std::memory_order_relaxed) + 1;
                             if (swFails <= 5 || (swFails % 60) == 0)
@@ -1766,14 +1771,14 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                         }
                     }
                 }
-                else if (!PresentD3D11Frame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent))
+                else if (!PresentD3D11Frame(m_Frame, srcHdr, statsSnapshot))
                 {
                     const uint32_t hwFails = m_DiagPresentHwFails.fetch_add(1, std::memory_order_relaxed) + 1;
                     av_frame_unref(m_SwFrame);
                     const int xferErr = av_hwframe_transfer_data(m_SwFrame, m_Frame, 0);
                     if (xferErr >= 0)
                     {
-                        if (!PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot, forceImmediatePresent))
+                        if (!PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot))
                         {
                             const uint32_t swFails = m_DiagPresentSwFails.fetch_add(1, std::memory_order_relaxed) + 1;
                             if (swFails <= 5 || (swFails % 60) == 0)
@@ -1792,7 +1797,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             }
             else
             {
-                if (!PresentSoftwareFrame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent))
+                if (!PresentSoftwareFrame(m_Frame, srcHdr, statsSnapshot))
                 {
                     const uint32_t swFails = m_DiagPresentSwFails.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (swFails <= 5 || (swFails % 60) == 0)
@@ -2235,8 +2240,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         return true;
     }
 
-    bool ClientVideoDecoder::PresentD3D11Frame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats,
-                                               bool forceImmediatePresent)
+    bool ClientVideoDecoder::PresentD3D11Frame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats)
     {
         auto* srcTex = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
         UINT subresource = static_cast<UINT>(reinterpret_cast<intptr_t>(frame->data[1]));
@@ -2283,7 +2287,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             m_LastHwFullRange = fullRange;
         }
 
-        const UINT syncInterval = (forceImmediatePresent || !m_Vsync.load()) ? 0U : 1U;
+        const UINT syncInterval = m_Vsync.load() ? 1U : 0U;
         bool presented = false;
         if (canPresentCopy)
         {
@@ -2437,8 +2441,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         return true;
     }
 
-    bool ClientVideoDecoder::PresentSoftwareFrame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats,
-                                                  bool forceImmediatePresent)
+    bool ClientVideoDecoder::PresentSoftwareFrame(AVFrame* frame, bool srcHdr, const OsmiumClientStats& stats)
     {
         if (!m_SwapChain || !m_BackbufferRtv || !m_VS || !m_PS) return false;
 
@@ -2502,7 +2505,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             m_Context->Unmap(m_BgraTex.Get(), 0);
         }
 
-        const UINT syncInterval = (forceImmediatePresent || !m_Vsync.load()) ? 0U : 1U;
+        const UINT syncInterval = m_Vsync.load() ? 1U : 0U;
         if (!RenderBgraQuadLocked(fw, fh, srcHdr, syncInterval, &stats))
         {
             return false;
