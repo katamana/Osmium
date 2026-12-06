@@ -822,10 +822,9 @@ public sealed partial class RemoteSessionWindow : Window
 
     private void RefreshTargetMouseSamplingHz()
     {
-        double hostFps = _hostStatus.Fps > 0 ? _hostStatus.Fps : _currentFps;
-        if (_latestStats.Fps > hostFps) hostFps = _latestStats.Fps;
-        hostFps = Math.Clamp(hostFps, 30.0, 240.0);
-        _targetMouseSamplingHz = Math.Clamp((int)Math.Ceiling(hostFps * 1.2) + 5, 75, 300);
+        // Test build: send moves at up to 1 kHz instead of ~1.2x host fps (149 Hz at 120 fps held a
+        // move back by up to 6.7 ms).
+        _targetMouseSamplingHz = 1000;
     }
 
     private void UpdateCachedVideoSurfaceBounds()
