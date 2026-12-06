@@ -66,6 +66,9 @@ namespace video = osmium::video;
 namespace {
 constexpr int64_t kRemoteInputTag = 0x4f534d49554d;
 constexpr uint32_t kMaxVirtualDisplaySlots = 8;
+// The hardware encoder takes ~10 ms per frame regardless of resolution but pipelines two frames, so one
+// frame in flight caps 120 Hz capture at 60 fps; more than two only queues frames and adds latency.
+constexpr int kMaxEncodesInFlight = 2;
 
 bool HasHostInputAccess() {
     return AXIsProcessTrusted() || CGPreflightPostEventAccess();
@@ -515,6 +518,8 @@ struct Host {
     bool hostHdrEnabled = false;
     bool hdrActive = false;
     bool hdrFallback = false;
+    bool lowLatencyActive = false;
+    bool lowLatencyFallback = false;
     proto::AuthRequestPayload profile;
     std::array<int, 256> keys;
     std::mutex gamepadMutex;
@@ -553,6 +558,8 @@ struct Host {
     uint32_t frame = 0;
     int width = 0, height = 0, fps = 0;
     std::atomic<int> bitrate{0};
+    std::atomic<int> encodesInFlight{0};
+    std::atomic<int> emptyOutputs{0};
     bool encoderUsesRelay = false;
     int routeAtEncode = 0;
     int pathBitrate = 0;
@@ -823,7 +830,8 @@ void Host::RunCapture() {
         } else {
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         }
-        config.minimumFrameInterval = CMTimeMake(1, fps);
+        // An interval of exactly 1/fps drops refreshes that arrive slightly early; leave 10% headroom.
+        config.minimumFrameInterval = CMTimeMake(9, fps * 10);
         config.queueDepth = 3;
         config.showsCursor = showCursor;
         if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
@@ -871,6 +879,12 @@ void Host::RunCapture() {
                         Process(packet);
                     }
                     if (OnRelay() != encoderUsesRelay) {
+                        reconfigure = true;
+                        break;
+                    }
+                    // Rebuild without low-latency rate control if it keeps producing no frames.
+                    if (lowLatencyActive && emptyOutputs.load() >= 8) {
+                        lowLatencyFallback = true;
                         reconfigure = true;
                         break;
                     }
@@ -940,6 +954,8 @@ void Host::ResetEncoder() {
             CFRelease(encoder);
             encoder = nullptr;
         }
+        encodesInFlight.store(0);
+        emptyOutputs.store(0);
         if (lastImage) {
             CVPixelBufferRelease(lastImage);
             lastImage = nullptr;
@@ -988,17 +1004,28 @@ bool Host::SetupEncoder() {
     const int ceiling = VideoBitrateLimit(profile.desiredBitrateKbps, relay);
     bitrate.store(ceiling);
     updatedBitrateLimit.store(0);
-    NSDictionary* specification = nil;
+    NSMutableDictionary* specification = [NSMutableDictionary dictionary];
     if (config.encoder == 1) {
-        specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
+        specification[(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
     } else if (config.encoder == 2) {
-        specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO};
+        specification[(__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @NO;
     }
-    const auto create = [this, specification] {
-        return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)specification, nullptr, nullptr,
+    const auto open = [this](NSDictionary* spec) {
+        return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)spec, nullptr, nullptr,
             [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
-                if (result == noErr && sample) static_cast<Host*>(ctx)->SendFrame(sample);
+                auto* host = static_cast<Host*>(ctx);
+                host->encodesInFlight.fetch_sub(1);
+                if (sample) host->emptyOutputs.store(0);
+                else host->emptyOutputs.fetch_add(1);
+                if (result == noErr && sample) host->SendFrame(sample);
             }, this, &encoder) == noErr;
+    };
+    // Low-latency rate control encodes each frame without lookahead; fall back where the encoder lacks it.
+    const auto create = [&] {
+        NSMutableDictionary* lowLatency = [specification mutableCopy];
+        lowLatency[(__bridge NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+        lowLatencyActive = !lowLatencyFallback && open(lowLatency);
+        return lowLatencyActive || open(specification.count ? specification : nil);
     };
     const bool wantHdr = profile.enableHdr != 0 && hostHdrEnabled && !hdrFallback;
     const auto preferred = profile.codecPreference > 0 ? profile.codecPreference : config.codec;
@@ -1011,6 +1038,8 @@ bool Host::SetupEncoder() {
     }
     hdrActive = false;
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    if (@available(macOS 13.0, *))
+        VTSessionSetProperty(encoder, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
     if (!pathBitrate || routeAtEncode != route) {
@@ -1139,6 +1168,8 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     const int route = transport.GetRoute();
     const bool relay = route == static_cast<int>(TransportRoute::CloudRelay);
     if (relay != encoderUsesRelay) return; // Capture restarts with the new path's limits.
+    // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is busy.
+    if (encodesInFlight.load() >= kMaxEncodesInFlight && !forceKey.load()) return;
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0))
         pts = CMTIME_IS_VALID(lastPts) ? CMTimeAdd(lastPts, CMTimeMake(1, fps)) : CMTimeMake(0, fps);
     lastPts = pts;
@@ -1187,8 +1218,10 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
         }
     }
     NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+    encodesInFlight.fetch_add(1);
     if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
             (__bridge CFDictionaryRef)options, nullptr, nullptr) != noErr) {
+        encodesInFlight.fetch_sub(1);
         status.store(-2);
         stop.store(true);
     }
