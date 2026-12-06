@@ -585,6 +585,9 @@ struct Host {
           isExtendedDisplay(extendedDisplay), targetDisplayId(targetDisplay),
           privacyWallpaper(extendedDisplay ? nil : wallpaper), showCursor(cursor), profile(p) {
         keys.fill(-1);
+        // Tag via the source, not per event: once kCGEventSourceUserData is set on an event it cannot be
+        // overwritten, which breaks tools that re-post copies with their own tag (e.g. Mos smooth scrolling).
+        if (source) CGEventSourceSetUserData(source, kRemoteInputTag);
     }
     ~Host() {
         stop.store(true);
@@ -634,7 +637,6 @@ struct Host {
             }
         }
         CGEventSetFlags(event, flags);
-        CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
         // The lock screen's password field ignores session-level events; inject at the HID level there.
         CGEventPost(screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
         CFRelease(event);
