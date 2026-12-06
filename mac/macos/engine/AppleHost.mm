@@ -822,8 +822,10 @@ void Host::RunCapture() {
         } else {
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         }
-        config.minimumFrameInterval = CMTimeMake(1, fps);
-        config.queueDepth = 3;
+        // An interval of exactly 1/fps drops refreshes that arrive a little early, halving the rate at the
+        // display's refresh. Leave headroom, and give the encoder and lastImage enough surfaces to hold.
+        config.minimumFrameInterval = CMTimeMake(9, fps * 10);
+        config.queueDepth = 8;
         config.showsCursor = showCursor;
         if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [OsmiumCaptureOutput new];
