@@ -619,10 +619,9 @@ struct Host {
     void Key(uint16_t vk, bool down, bool extended = false);
     void Button(size_t i, bool down, CGPoint pos);
 
-    void Post(CGEventRef event, bool modifiers = true, bool hidTap = false) const {
-        if (!event) return;
+    CGEventFlags HeldModifiers() const {
         CGEventFlags flags = 0;
-        if (modifiers) for (int key : keys) {
+        for (int key : keys) {
             switch (key) {
             case kVK_Shift: case kVK_RightShift: flags |= kCGEventFlagMaskShift; break;
             case kVK_Command: case kVK_RightCommand: flags |= kCGEventFlagMaskCommand; break;
@@ -631,10 +630,15 @@ struct Host {
             default: break;
             }
         }
-        CGEventSetFlags(event, flags);
+        return flags;
+    }
+
+    void Post(CGEventRef event, bool modifiers = true) const {
+        if (!event) return;
+        CGEventSetFlags(event, modifiers ? HeldModifiers() : 0);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
         // The lock screen's password field ignores session-level events; inject at the HID level there.
-        CGEventPost(hidTap || screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
+        CGEventPost(screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
         CFRelease(event);
     }
     CGPoint Cursor() const {
@@ -991,19 +995,25 @@ bool Host::SetupEncoder() {
     const int ceiling = VideoBitrateLimit(profile.desiredBitrateKbps, relay);
     bitrate.store(ceiling);
     updatedBitrateLimit.store(0);
-    NSDictionary* specification = nil;
+    NSMutableDictionary* specification = [NSMutableDictionary dictionary];
     if (config.encoder == 1) {
-        specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
+        specification[(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
     } else if (config.encoder == 2) {
-        specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO};
+        specification[(__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @NO;
     }
-    const auto create = [this, specification] {
-        return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)specification, nullptr, nullptr,
+    const auto open = [this](NSDictionary* spec) {
+        return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)spec, nullptr, nullptr,
             [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
                 auto* host = static_cast<Host*>(ctx);
                 host->encodesInFlight.fetch_sub(1);
                 if (result == noErr && sample) host->SendFrame(sample);
             }, this, &encoder) == noErr;
+    };
+    // Low-latency rate control encodes each frame without lookahead; fall back where the encoder lacks it.
+    const auto create = [&] {
+        NSMutableDictionary* lowLatency = [specification mutableCopy];
+        lowLatency[(__bridge NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+        return open(lowLatency) || open(specification.count ? specification : nil);
     };
     const bool wantHdr = profile.enableHdr != 0 && hostHdrEnabled && !hdrFallback;
     const auto preferred = profile.codecPreference > 0 ? profile.codecPreference : config.codec;
@@ -1016,6 +1026,8 @@ bool Host::SetupEncoder() {
     }
     hdrActive = false;
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    if (@available(macOS 13.0, *))
+        VTSessionSetProperty(encoder, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
     if (!pathBitrate || routeAtEncode != route) {
@@ -1142,8 +1154,8 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     const int route = transport.GetRoute();
     const bool relay = route == static_cast<int>(TransportRoute::CloudRelay);
     if (relay != encoderUsesRelay) return; // Capture restarts with the new path's limits.
-    // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is behind.
-    if (encodesInFlight.load() >= 2 && !forceKey.load()) return;
+    // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is busy.
+    if (encodesInFlight.load() >= 1 && !forceKey.load()) return;
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0))
         pts = CMTIME_IS_VALID(lastPts) ? CMTimeAdd(lastPts, CMTimeMake(1, fps)) : CMTimeMake(0, fps);
     lastPts = pts;
@@ -1587,15 +1599,21 @@ void Host::Process(const std::vector<uint8_t>& packet) {
         Button(static_cast<size_t>(btn->button) - 1, btn->isDown != 0, Cursor());
     } else if (type == Type::InputMouseWheel && len == sizeof(proto::InputMouseWheelPayload)) {
         auto* wheel = reinterpret_cast<const proto::InputMouseWheelPayload*>(data);
-        // Deltas arrive in WHEEL_DELTA (120) units. Emit whole lines at the HID level like a physical
-        // wheel, which apps honor, and carry high-resolution remainders to the next notch.
+        // Deltas arrive in WHEEL_DELTA (120) units. Emit whole lines like a physical wheel and carry
+        // high-resolution remainders. Scroll events from the private event source are ignored, so use
+        // a default-source event, keep its own flags, and add the held modifiers.
         wheelRemainderY += wheel->deltaY;
         wheelRemainderX += wheel->deltaX;
         const int lines = wheelRemainderY / 120, columns = wheelRemainderX / 120;
         wheelRemainderY %= 120;
         wheelRemainderX %= 120;
-        if (lines || columns)
-            Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, lines, -columns), true, true);
+        if (auto event = (lines || columns)
+                ? CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 2, lines, -columns) : nullptr) {
+            CGEventSetFlags(event, CGEventGetFlags(event) | HeldModifiers());
+            CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
+            CGEventPost(kCGHIDEventTap, event);
+            CFRelease(event);
+        }
     } else if (type == Type::InputUnicodeText && len <= sizeof(*hdr) + 4096) {
         NSString* text = [[NSString alloc] initWithBytes:data + sizeof(*hdr) length:len - sizeof(*hdr)
             encoding:NSUTF8StringEncoding];
