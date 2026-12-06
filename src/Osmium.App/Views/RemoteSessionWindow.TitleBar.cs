@@ -940,6 +940,12 @@ public sealed partial class RemoteSessionWindow : Window
 
     private bool IsVirtualMouseEngagedNow => _mouseMode == 1;
 
+    private bool UseHostCursorWithControllerMouse =>
+        _mouseMode == 0 && App.Engine.SettingsService.Settings.ShowHostCursorWithControllerMouse;
+
+    /// <summary>ControlMouseMode.hideHostCursor: 0 lets the host draw its cursor into the video.</summary>
+    private int HideHostCursorFlag => IsVirtualMouseEngagedNow || UseHostCursorWithControllerMouse ? 0 : 1;
+
     private bool CanUseRemoteCursor
         => _isWindowFocused &&
            !_desktopPairRequested &&
@@ -953,7 +959,7 @@ public sealed partial class RemoteSessionWindow : Window
            _openFlyoutCount == 0;
 
     private bool ShouldHideLocalVideoCursor
-        => CanUseRemoteCursor && (IsVirtualMouseEngagedNow ||
+        => CanUseRemoteCursor && (IsVirtualMouseEngagedNow || UseHostCursorWithControllerMouse ||
            CurrentSmartMouseStatus is { Mode: SmartMouseMode.Confined } or
                { Mode: SmartMouseMode.Absolute, Visibility: SmartMouseVisibility.Hidden });
 

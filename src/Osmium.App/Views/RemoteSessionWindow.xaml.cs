@@ -540,6 +540,7 @@ public sealed partial class RemoteSessionWindow : Window
             MouseModeControllerMenuItem.IsChecked = _mouseMode == 0;
             MouseModeVirtualMenuItem.IsChecked = _mouseMode == 1;
             MouseModeSmartMenuItem.IsChecked = _mouseMode == 2;
+            HostCursorMenuItem.IsChecked = App.Engine.SettingsService.Settings.ShowHostCursorWithControllerMouse;
 
             PopulateFpsMenu();
             RebuildScaleOptions(1920, 1080);
@@ -620,6 +621,7 @@ public sealed partial class RemoteSessionWindow : Window
         ApplyKeyboardMenuText();
             MouseModeVirtualMenuItem.Text = LocalizationService.GetString("Session_UseVirtualMouse");
             MouseModeSmartMenuItem.Text = LocalizationService.GetString("Session_SmartMode");
+            HostCursorMenuItem.Text = LocalizationService.GetString("Session_HostCursorWithControllerMouse");
             ReleaseCursorLockMenuItem.Text = LocalizationService.GetString("Session_ReleaseCursorLock");
 
             MenuSubAudio.Text = LocalizationService.GetString("Session_MenuAudio");
@@ -845,6 +847,11 @@ public sealed partial class RemoteSessionWindow : Window
         }
 
         _clientHandle = handle;
+        if (UseHostCursorWithControllerMouse)
+        {
+            NativeMethods.Osmium_ClientSetMouseMode(handle, _mouseMode, HideHostCursorFlag);
+        }
+
         PushDisplayModeToNative(syncRotation: true);
         ApplyOutputVolume();
         _cursorShapeDel = shapeId =>
