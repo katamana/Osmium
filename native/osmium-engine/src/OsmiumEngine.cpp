@@ -4139,6 +4139,60 @@ namespace
         uint8_t colorFlags = 0;
         uint64_t captureTimeUs = 0;
         std::vector<uint8_t> payload;
+        uint64_t firstChunkUs = 0; // [osmium-diag]
+        uint64_t assembledUs = 0;  // [osmium-diag]
+    };
+
+    // [osmium-diag] Client-side video latency per stage, averaged over one stats window.
+    // captureTimeUs from a Mac host is stamped when SendFrame starts (after encode).
+    struct DiagVideoLatency
+    {
+        struct Stage
+        {
+            double sum = 0.0;
+            double max = 0.0;
+            uint32_t count = 0;
+            void Add(double ms)
+            {
+                sum += ms;
+                if (ms > max) max = ms;
+                ++count;
+            }
+            double Avg() const { return count ? sum / count : 0.0; }
+        };
+
+        Stage net, reasm, queue, render, total;
+        uint32_t frames = 0;
+        uint32_t backlogFrames = 0;
+
+        void Add(const AssembledVideoFrame& f, uint64_t popUs, uint64_t doneUs, bool hasOffset, int64_t offsetUs,
+                 size_t queuedAfterPop)
+        {
+            ++frames;
+            if (queuedAfterPop > 0) ++backlogFrames;
+            if (f.firstChunkUs && f.assembledUs >= f.firstChunkUs) reasm.Add((f.assembledUs - f.firstChunkUs) / 1000.0);
+            if (f.assembledUs && popUs >= f.assembledUs) queue.Add((popUs - f.assembledUs) / 1000.0);
+            if (doneUs >= popUs) render.Add((doneUs - popUs) / 1000.0);
+            if (hasOffset && f.captureTimeUs && f.firstChunkUs)
+            {
+                const double sentUs = static_cast<double>(f.captureTimeUs) + static_cast<double>(offsetUs);
+                net.Add((static_cast<double>(f.firstChunkUs) - sentUs) / 1000.0);
+                total.Add((static_cast<double>(doneUs) - sentUs) / 1000.0);
+            }
+        }
+
+        std::string Flush()
+        {
+            if (frames == 0) return {};
+            char line[256];
+            snprintf(line, sizeof(line),
+                     "Lat ms avg/max  net %.1f/%.1f  asm %.1f/%.1f  queue %.1f/%.1f  dec+present %.1f/%.1f  "
+                     "send->present %.1f/%.1f  (%u fr, backlog %u)",
+                     net.Avg(), net.max, reasm.Avg(), reasm.max, queue.Avg(), queue.max, render.Avg(), render.max,
+                     total.Avg(), total.max, frames, backlogFrames);
+            *this = DiagVideoLatency{};
+            return line;
+        }
     };
 
     struct PendingFrameChunks
@@ -4160,6 +4214,7 @@ namespace
         int height = 0;
         uint8_t colorFlags = 0;
         uint64_t captureTimeUs = 0;
+        uint64_t firstChunkUs = 0; // [osmium-diag]
         uint16_t totalChunks = 0;
         uint16_t receivedCount = 0;
         uint32_t chunkStride = 0;
@@ -4264,6 +4319,7 @@ namespace
             pf.height = height;
             pf.colorFlags = colorFlags;
             pf.captureTimeUs = captureTimeUs;
+            pf.firstChunkUs = NowMicros(); // [osmium-diag]
             pf.totalChunks = totalChunks;
             pf.receivedMask.assign(totalChunks, 0);
             pf.createdMs = nowMs;
@@ -4365,6 +4421,7 @@ namespace
         outFrame.height = pf.height;
         outFrame.colorFlags = pf.colorFlags;
         outFrame.captureTimeUs = pf.captureTimeUs;
+        outFrame.firstChunkUs = pf.firstChunkUs; // [osmium-diag]
         outFrame.payload = std::move(pf.flatBuf);
 
         if (completed) completed->Add(frameId);
@@ -4422,6 +4479,7 @@ namespace
             outFrame.height = hdr->height;
             outFrame.colorFlags = hdr->colorFlags;
             outFrame.captureTimeUs = hdr->captureTimeUs;
+            outFrame.firstChunkUs = NowMicros(); // [osmium-diag]
             outFrame.payload.assign(dataPtr, dataPtr + dataBytes);
             if (completed) completed->Add(hdr->frameId);
             pending.erase(hdr->frameId);
@@ -4643,6 +4701,8 @@ namespace
         std::condition_variable queueCv;
         std::deque<AssembledVideoFrame> frameQueue;
         SessionVideoDecodeGate decodeGate;
+        std::atomic<int64_t> diagClockOffsetUs{0};    // [osmium-diag] client clock - host clock
+        std::atomic<bool> diagHasClockOffset{false};  // [osmium-diag]
 
         std::atomic<uint32_t> actionSeqCounter{1};
         std::mutex retxMutex;
@@ -5166,6 +5226,7 @@ namespace
                     if (assembled)
                     {
                         ctx->receivedFrames.fetch_add(1);
+                        frame.assembledUs = NowMicros(); // [osmium-diag]
                         uint32_t queueDropped;
                         {
                             std::lock_guard<std::mutex> ql(ctx->queueMutex);
@@ -5255,6 +5316,12 @@ namespace
                             ctx->audioPlayer.RecordClockOffset(
                                 midClientUs - static_cast<int64_t>(pong->hostTimeUs),
                                 static_cast<uint32_t>(std::min<uint64_t>(rttUs, UINT32_MAX)));
+                            if (rttUs <= 5000ULL) // [osmium-diag] LAN pongs only: offset error <= rtt/2
+                            {
+                                ctx->diagClockOffsetUs.store(midClientUs - static_cast<int64_t>(pong->hostTimeUs),
+                                                             std::memory_order_relaxed);
+                                ctx->diagHasClockOffset.store(true, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
@@ -5713,6 +5780,7 @@ namespace
         uint32_t diagPrevDecoded = 0;
         bool prevGateWaiting = true;
         bool needsVideoAfterLinkGap = false;
+        DiagVideoLatency diagLatency; // [osmium-diag]
 
         auto requestIdrBackoff = [&](uint64_t curMs, uint64_t curRttMs,
                                      const AssembledVideoFrame* rejectedFrame = nullptr)
@@ -5778,6 +5846,7 @@ namespace
             bool headIsKey = false;
             size_t queuedAfterPop = 0;
             uint64_t queueSpanMs = 0;
+            uint64_t popUs = 0; // [osmium-diag]
             {
                 std::unique_lock<std::mutex> ql(ctx->queueMutex);
                 if (ctx->frameQueue.empty())
@@ -5787,6 +5856,7 @@ namespace
                 uint32_t gateDropped = 0;
                 hasFrame = ctx->decodeGate.SelectNext(
                     ctx->frameQueue, NowMillis(), gateDropped, nextFrame, reorderGraceMs);
+                popUs = NowMicros(); // [osmium-diag]
                 queuedAfterPop = ctx->frameQueue.size();
                 gateWaiting = ctx->decodeGate.waitingForKeyframe;
                 gateLastFed = ctx->decodeGate.LastFedFrameId();
@@ -5895,7 +5965,11 @@ namespace
                         needsVideoAfterLinkGap = false;
                         if (nextFrame.captureTimeUs > 0)
                         {
-                            ctx->audioPlayer.NotifyVideoFrameRendered(nextFrame.captureTimeUs, NowMicros());
+                            const uint64_t doneUs = NowMicros();
+                            ctx->audioPlayer.NotifyVideoFrameRendered(nextFrame.captureTimeUs, doneUs);
+                            diagLatency.Add(nextFrame, popUs, doneUs, // [osmium-diag]
+                                            ctx->diagHasClockOffset.load(std::memory_order_relaxed),
+                                            ctx->diagClockOffsetUs.load(std::memory_order_relaxed), queuedAfterPop);
                         }
                         hasRenderedFirstFrame = true;
                         if (nextFrame.isKeyFrame || (!gateWaiting && queuedAfterPop <= osmium::kVideoMaxOrderedBacklog))
@@ -5953,6 +6027,10 @@ namespace
                 stats.bitrateMbps = (static_cast<double>(bytesWin) * 8.0) / (sec * 1000000.0);
                 stats.decodeLatencyMs = avgDecodeMs;
                 stats.rttMs = ctx->transport->GetLastRttMs();
+                if (const std::string latencyLine = diagLatency.Flush(); !latencyLine.empty()) // [osmium-diag]
+                {
+                    OSM_LOG_INFO("[osmium-diag] %s", latencyLine.c_str());
+                }
                 stats.nativeWidth = ctx->nativeWidth.load() > 0 ? ctx->nativeWidth.load() : stats.videoWidth;
                 stats.nativeHeight = ctx->nativeHeight.load() > 0 ? ctx->nativeHeight.load() : stats.videoHeight;
                 stats.receivedPackets = rxPkts;
