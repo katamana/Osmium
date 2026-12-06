@@ -71,6 +71,17 @@ bool HasHostInputAccess() {
     return AXIsProcessTrusted() || CGPreflightPostEventAccess();
 }
 
+// CGDisplayPixelsWide/High report points, which halve the size of a HiDPI mode; capture the backing pixels.
+CGSize DisplayPixelSize(CGDirectDisplayID display) {
+    CGSize size = CGSizeMake(CGDisplayPixelsWide(display), CGDisplayPixelsHigh(display));
+    if (auto mode = CGDisplayCopyDisplayMode(display)) {
+        const auto w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
+        if (w > 0 && h > 0) size = CGSizeMake(w, h);
+        CGDisplayModeRelease(mode);
+    }
+    return size;
+}
+
 struct VirtualDisplayRegistry {
     std::mutex mutex;
     std::unordered_map<uint32_t, CGVirtualDisplay*> slots;
@@ -513,6 +524,7 @@ struct Host {
     std::array<uint64_t, std::size(mouse)> lastClick{};
     std::array<CGPoint, std::size(mouse)> clickAt{};
     uint16_t lastAction = 0;
+    int wheelRemainderX = 0, wheelRemainderY = 0;
     uint64_t lastKeyRequest = 0;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     std::thread worker;
@@ -606,7 +618,7 @@ struct Host {
     void Key(uint16_t vk, bool down, bool extended = false);
     void Button(size_t i, bool down, CGPoint pos);
 
-    void Post(CGEventRef event, bool modifiers = true) const {
+    void Post(CGEventRef event, bool modifiers = true, bool hidTap = false) const {
         if (!event) return;
         CGEventFlags flags = 0;
         if (modifiers) for (int key : keys) {
@@ -621,7 +633,7 @@ struct Host {
         CGEventSetFlags(event, flags);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
         // The lock screen's password field ignores session-level events; inject at the HID level there.
-        CGEventPost(screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
+        CGEventPost(hidTap || screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
         CFRelease(event);
     }
     CGPoint Cursor() const {
@@ -810,8 +822,10 @@ void Host::RunCapture() {
         } else {
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         }
-        config.minimumFrameInterval = CMTimeMake(1, fps);
-        config.queueDepth = 3;
+        // An interval of exactly 1/fps drops refreshes that arrive a little early, halving the rate at the
+        // display's refresh. Leave headroom, and give the encoder and lastImage enough surfaces to hold.
+        config.minimumFrameInterval = CMTimeMake(9, fps * 10);
+        config.queueDepth = 8;
         config.showsCursor = showCursor;
         if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [OsmiumCaptureOutput new];
@@ -954,8 +968,9 @@ void Host::ResetBitratePath(int route, uint64_t now) {
 }
 
 bool Host::SetupEncoder() {
-    const int nativeW = static_cast<int>(CGDisplayPixelsWide(display));
-    const int nativeH = static_cast<int>(CGDisplayPixelsHigh(display));
+    const auto pixels = DisplayPixelSize(display);
+    const int nativeW = static_cast<int>(pixels.width);
+    const int nativeH = static_cast<int>(pixels.height);
     if (nativeW <= 1 || nativeH <= 1) return false;
     const auto cap = [](int setting, int minimum, int maximum) {
         return setting > 0 ? std::clamp(setting, minimum, maximum) : maximum;
@@ -1269,8 +1284,9 @@ void Host::SendFrame(CMSampleBufferRef sample) {
 void Host::SendStatus() {
     speakerMute.Refresh(CanMuteSpeaker());
     bounds = CGDisplayBounds(display);
-    const auto nativeW = CGDisplayPixelsWide(display);
-    const auto nativeH = CGDisplayPixelsHigh(display);
+    const auto pixels = DisplayPixelSize(display);
+    const auto nativeW = static_cast<int>(pixels.width);
+    const auto nativeH = static_cast<int>(pixels.height);
     const auto primary = CGMainDisplayID();
     auto* screens = [NSMutableArray arrayWithCapacity:isExtendedDisplay ? 1 : displays.size()];
     if (isExtendedDisplay) {
@@ -1286,8 +1302,9 @@ void Host::SendStatus() {
             auto mode = CGDisplayCopyDisplayMode(id);
             const auto hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
             if (mode) CGDisplayModeRelease(mode);
-            [screens addObject:@{@"index": @(i), @"width": @(CGDisplayPixelsWide(id)),
-                @"height": @(CGDisplayPixelsHigh(id)), @"refreshRate": @(hz > 0 ? std::lround(hz) : 60),
+            const auto size = DisplayPixelSize(id);
+            [screens addObject:@{@"index": @(i), @"width": @(static_cast<int>(size.width)),
+                @"height": @(static_cast<int>(size.height)), @"refreshRate": @(hz > 0 ? std::lround(hz) : 60),
                 @"isPrimary": @(id == primary)}];
         }
     }
@@ -1562,8 +1579,15 @@ void Host::Process(const std::vector<uint8_t>& packet) {
         Button(static_cast<size_t>(btn->button) - 1, btn->isDown != 0, Cursor());
     } else if (type == Type::InputMouseWheel && len == sizeof(proto::InputMouseWheelPayload)) {
         auto* wheel = reinterpret_cast<const proto::InputMouseWheelPayload*>(data);
-        Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 2,
-              static_cast<int>(wheel->deltaY) / 3, -static_cast<int>(wheel->deltaX) / 3));
+        // Deltas arrive in WHEEL_DELTA (120) units. Emit whole lines at the HID level like a physical
+        // wheel, which apps honor, and carry high-resolution remainders to the next notch.
+        wheelRemainderY += wheel->deltaY;
+        wheelRemainderX += wheel->deltaX;
+        const int lines = wheelRemainderY / 120, columns = wheelRemainderX / 120;
+        wheelRemainderY %= 120;
+        wheelRemainderX %= 120;
+        if (lines || columns)
+            Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, lines, -columns), true, true);
     } else if (type == Type::InputUnicodeText && len <= sizeof(*hdr) + 4096) {
         NSString* text = [[NSString alloc] initWithBytes:data + sizeof(*hdr) length:len - sizeof(*hdr)
             encoding:NSUTF8StringEncoding];
