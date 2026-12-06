@@ -71,6 +71,17 @@ bool HasHostInputAccess() {
     return AXIsProcessTrusted() || CGPreflightPostEventAccess();
 }
 
+// CGDisplayPixelsWide/High report points, which halve the size of a HiDPI mode; capture the backing pixels.
+CGSize DisplayPixelSize(CGDirectDisplayID display) {
+    CGSize size = CGSizeMake(CGDisplayPixelsWide(display), CGDisplayPixelsHigh(display));
+    if (auto mode = CGDisplayCopyDisplayMode(display)) {
+        const auto w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
+        if (w > 0 && h > 0) size = CGSizeMake(w, h);
+        CGDisplayModeRelease(mode);
+    }
+    return size;
+}
+
 struct VirtualDisplayRegistry {
     std::mutex mutex;
     std::unordered_map<uint32_t, CGVirtualDisplay*> slots;
@@ -955,8 +966,9 @@ void Host::ResetBitratePath(int route, uint64_t now) {
 }
 
 bool Host::SetupEncoder() {
-    const int nativeW = static_cast<int>(CGDisplayPixelsWide(display));
-    const int nativeH = static_cast<int>(CGDisplayPixelsHigh(display));
+    const auto pixels = DisplayPixelSize(display);
+    const int nativeW = static_cast<int>(pixels.width);
+    const int nativeH = static_cast<int>(pixels.height);
     if (nativeW <= 1 || nativeH <= 1) return false;
     const auto cap = [](int setting, int minimum, int maximum) {
         return setting > 0 ? std::clamp(setting, minimum, maximum) : maximum;
@@ -1270,8 +1282,9 @@ void Host::SendFrame(CMSampleBufferRef sample) {
 void Host::SendStatus() {
     speakerMute.Refresh(CanMuteSpeaker());
     bounds = CGDisplayBounds(display);
-    const auto nativeW = CGDisplayPixelsWide(display);
-    const auto nativeH = CGDisplayPixelsHigh(display);
+    const auto pixels = DisplayPixelSize(display);
+    const auto nativeW = static_cast<int>(pixels.width);
+    const auto nativeH = static_cast<int>(pixels.height);
     const auto primary = CGMainDisplayID();
     auto* screens = [NSMutableArray arrayWithCapacity:isExtendedDisplay ? 1 : displays.size()];
     if (isExtendedDisplay) {
@@ -1287,8 +1300,9 @@ void Host::SendStatus() {
             auto mode = CGDisplayCopyDisplayMode(id);
             const auto hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
             if (mode) CGDisplayModeRelease(mode);
-            [screens addObject:@{@"index": @(i), @"width": @(CGDisplayPixelsWide(id)),
-                @"height": @(CGDisplayPixelsHigh(id)), @"refreshRate": @(hz > 0 ? std::lround(hz) : 60),
+            const auto size = DisplayPixelSize(id);
+            [screens addObject:@{@"index": @(i), @"width": @(static_cast<int>(size.width)),
+                @"height": @(static_cast<int>(size.height)), @"refreshRate": @(hz > 0 ? std::lround(hz) : 60),
                 @"isPrimary": @(id == primary)}];
         }
     }
