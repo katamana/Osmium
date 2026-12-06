@@ -7,6 +7,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <mach/mach_time.h>
 #include <mbedtls/platform_util.h>
 #include "AndroidAudioEngine.h"
 #include "MobileTransport.h"
@@ -560,6 +561,7 @@ struct Host {
     // [osmium-diag] temporary counters, dev branch only.
     std::atomic<int> diagCap{0}, diagEnc{0}, diagSkip{0}, diagOut{0}, diagSent{0};
     std::atomic<int64_t> diagLatSum{0}, diagLatMax{0}, diagCapLagSum{0}, diagCapLagMax{0}, diagSendLagSum{0}, diagSendLagMax{0};
+    std::atomic<int64_t> diagDispLagSum{0}, diagDispLagMax{0};
     uint64_t diagLastLog = 0;
     static int64_t DiagLagUs(CMTime pts) {
         return static_cast<int64_t>((CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - CMTimeGetSeconds(pts)) * 1e6);
@@ -837,8 +839,12 @@ void Host::RunCapture() {
         }
         // An interval of exactly 1/fps drops refreshes that arrive a little early, halving the rate at the
         // display's refresh. Leave headroom, and give the encoder and lastImage enough surfaces to hold.
-        config.minimumFrameInterval = CMTimeMake(9, fps * 10);
-        config.queueDepth = 8;
+        const NSInteger diagDepth = [[NSUserDefaults standardUserDefaults] integerForKey:@"osmiumDiagQueueDepth"];
+        const NSInteger diagPct = [[NSUserDefaults standardUserDefaults] integerForKey:@"osmiumDiagIntervalPct"];
+        config.minimumFrameInterval = CMTimeMake(static_cast<int64_t>(diagPct > 0 ? diagPct : 90), fps * 100);
+        config.queueDepth = diagDepth > 0 ? diagDepth : 8;
+        NSLog(@"[osmium-diag] capture queueDepth=%ld intervalPct=%ld fps=%d %dx%d", static_cast<long>(config.queueDepth),
+            static_cast<long>(diagPct > 0 ? diagPct : 90), fps, width, height);
         config.showsCursor = showCursor;
         if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [OsmiumCaptureOutput new];
@@ -1080,12 +1086,20 @@ void Host::OnSample(CMSampleBufferRef sample) {
     auto image = CMSampleBufferGetImageBuffer(sample);
     if (!image) return;
     auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    uint64_t diagDisplayMach = 0;
     if (attachments && CFArrayGetCount(attachments)) {
         auto* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
         auto* status = (NSNumber*)info[SCStreamFrameInfoStatus];
         if (status && status.integerValue != SCFrameStatusComplete) return;
+        diagDisplayMach = [(NSNumber*)info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
     }
     diagCap.fetch_add(1);
+    if (diagDisplayMach) {
+        static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
+        const int64_t dispLag = static_cast<int64_t>((mach_absolute_time() - diagDisplayMach) * tb.numer / tb.denom / 1000);
+        diagDispLagSum.fetch_add(dispLag);
+        DiagMax(diagDispLagMax, dispLag);
+    }
     {
         const int64_t capLag = DiagLagUs(CMSampleBufferGetPresentationTimeStamp(sample));
         diagCapLagSum.fetch_add(capLag);
@@ -1093,9 +1107,10 @@ void Host::OnSample(CMSampleBufferRef sample) {
     }
     if (const auto nowMs = MobileTransport::NowMillis(); nowMs - diagLastLog >= 1000) {
         const int out = diagOut.exchange(0), cap = diagCap.exchange(0), sent = diagSent.exchange(0);
-        NSLog(@"[osmium-diag] cap=%d enc=%d skip=%d out=%d enc_avg=%.1f enc_max=%.1f caplag_avg=%.1f caplag_max=%.1f "
-               "sendlag_avg=%.1f sendlag_max=%.1f %dx%d kbps=%d",
+        NSLog(@"[osmium-diag] cap=%d enc=%d skip=%d out=%d disp_avg=%.1f disp_max=%.1f enc_avg=%.1f enc_max=%.1f "
+               "caplag_avg=%.1f caplag_max=%.1f sendlag_avg=%.1f sendlag_max=%.1f %dx%d kbps=%d",
             cap, diagEnc.exchange(0), diagSkip.exchange(0), out,
+            cap ? diagDispLagSum.exchange(0) / 1000.0 / cap : 0.0, diagDispLagMax.exchange(0) / 1000.0,
             out ? diagLatSum.exchange(0) / 1000.0 / out : 0.0, diagLatMax.exchange(0) / 1000.0,
             cap ? diagCapLagSum.exchange(0) / 1000.0 / cap : 0.0, diagCapLagMax.exchange(0) / 1000.0,
             sent ? diagSendLagSum.exchange(0) / 1000.0 / sent : 0.0, diagSendLagMax.exchange(0) / 1000.0,
