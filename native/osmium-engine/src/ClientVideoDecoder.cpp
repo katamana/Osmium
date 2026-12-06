@@ -1739,6 +1739,11 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             outDecodeMs = static_cast<double>(NowMicros() - t0) / 1000.0;
             ResizeSwapChainIfNeeded(srcHdr);
 
+            // Test build: a newer frame is already queued. Decoding keeps the reference chain intact, but
+            // presenting this one would block on the swap chain (frame latency 1) and delay every later frame
+            // by a refresh, so the backlog never drains when the host runs at or above the display rate.
+            if (forceImmediatePresent) return true;
+
             if (m_Frame->format == AV_PIX_FMT_D3D11)
             {
                 if (m_DecodeOnSeparateGpu)
