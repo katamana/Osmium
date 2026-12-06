@@ -414,6 +414,7 @@
   <data name="Session_UseControllerMouse" xml:space="preserve"><value>使用主控端鼠标</value></data>
   <data name="Session_UseVirtualMouse" xml:space="preserve"><value>使用被控端鼠标</value></data>
   <data name="Session_SmartMode" xml:space="preserve"><value>智能模式</value></data>
+  <data name="Session_HostCursorWithControllerMouse" xml:space="preserve"><value>主控端鼠标时显示被控端光标</value></data>
   <data name="Session_ReleaseCursorLock" xml:space="preserve"><value>释放鼠标锁定</value></data>
   <data name="Session_AudioTitle" xml:space="preserve"><value>虚拟音频外设共享</value></data>
   <data name="Session_VirtualSpeaker" xml:space="preserve"><value>虚拟扬声器</value></data>

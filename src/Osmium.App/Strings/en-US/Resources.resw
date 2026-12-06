@@ -414,6 +414,7 @@
   <data name="Session_UseControllerMouse" xml:space="preserve"><value>Use Controller Mouse</value></data>
   <data name="Session_UseVirtualMouse" xml:space="preserve"><value>Use Host Mouse</value></data>
   <data name="Session_SmartMode" xml:space="preserve"><value>Smart Mode</value></data>
+  <data name="Session_HostCursorWithControllerMouse" xml:space="preserve"><value>Show Host Cursor with Controller Mouse</value></data>
   <data name="Session_ReleaseCursorLock" xml:space="preserve"><value>Release Mouse Lock</value></data>
   <data name="Session_AudioTitle" xml:space="preserve"><value>Virtual Audio Peripherals</value></data>
   <data name="Session_VirtualSpeaker" xml:space="preserve"><value>Virtual Speaker</value></data>

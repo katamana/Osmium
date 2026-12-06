@@ -643,6 +643,16 @@ public sealed class OsmiumSettings
         set;
     } = RemoteMouseMode.ControllerMouse;
 
+    /// <summary>
+    /// With the controller mouse, hide the local cursor over the video and let the host draw its
+    /// cursor into the stream, so the pointer and dragged content move together.
+    /// </summary>
+    public bool ShowHostCursorWithControllerMouse
+    {
+        get;
+        set;
+    } = false;
+
     public bool AbsoluteTouchMode
     {
         get;

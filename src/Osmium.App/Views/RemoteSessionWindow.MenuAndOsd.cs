@@ -862,15 +862,29 @@ public sealed partial class RemoteSessionWindow : Window
         App.Engine.SettingsService.Settings.PreferredMouseMode = (RemoteMouseMode)_mouseMode;
         SaveSessionProfile();
 
-        NativeMethods.Osmium_ClientSetMouseMode(_clientHandle, _mouseMode, _mouseMode != 1 ? 1 : 0);
+        NativeMethods.Osmium_ClientSetMouseMode(_clientHandle, _mouseMode, HideHostCursorFlag);
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!_isClosed)
             {
                 VideoInputSurface.Focus(FocusState.Programmatic);
                 SyncKeyboardHookAndCursorCapture();
+                ApplyRemoteCursorShapeToSurface();
             }
         });
+    }
+
+    private void HostCursorMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingUi) return;
+        App.Engine.SettingsService.Settings.ShowHostCursorWithControllerMouse = HostCursorMenuItem.IsChecked;
+        App.Engine.SettingsService.SaveSettings();
+        if (_clientHandle != IntPtr.Zero)
+        {
+            NativeMethods.Osmium_ClientSetMouseMode(_clientHandle, _mouseMode, HideHostCursorFlag);
+        }
+
+        ApplyRemoteCursorShapeToSurface();
     }
 
     private void ReleaseCursorLockItem_Click(object sender, RoutedEventArgs e)
