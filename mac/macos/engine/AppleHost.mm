@@ -557,6 +557,16 @@ struct Host {
     std::atomic<int> bitrate{0};
     std::atomic<int> encodesInFlight{0};
     std::atomic<int> emptyOutputs{0};
+    // [osmium-diag] temporary counters, dev branch only.
+    std::atomic<int> diagCap{0}, diagEnc{0}, diagSkip{0}, diagOut{0}, diagSent{0};
+    std::atomic<int64_t> diagLatSum{0}, diagLatMax{0}, diagCapLagSum{0}, diagCapLagMax{0}, diagSendLagSum{0}, diagSendLagMax{0};
+    uint64_t diagLastLog = 0;
+    static int64_t DiagLagUs(CMTime pts) {
+        return static_cast<int64_t>((CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - CMTimeGetSeconds(pts)) * 1e6);
+    }
+    static void DiagMax(std::atomic<int64_t>& slot, int64_t v) {
+        for (int64_t m = slot.load(); v > m && !slot.compare_exchange_weak(m, v);) {}
+    }
     bool encoderUsesRelay = false;
     int routeAtEncode = 0;
     int pathBitrate = 0;
@@ -1008,9 +1018,14 @@ bool Host::SetupEncoder() {
     }
     const auto open = [this](NSDictionary* spec) {
         return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)spec, nullptr, nullptr,
-            [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
+            [](void* ctx, void* refcon, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
                 auto* host = static_cast<Host*>(ctx);
                 host->encodesInFlight.fetch_sub(1);
+                const int64_t lat = static_cast<int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000) -
+                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(refcon));
+                if (sample) host->diagOut.fetch_add(1);
+                host->diagLatSum.fetch_add(lat);
+                DiagMax(host->diagLatMax, lat);
                 if (sample) host->emptyOutputs.store(0);
                 else host->emptyOutputs.fetch_add(1);
                 if (result == noErr && sample) host->SendFrame(sample);
@@ -1021,6 +1036,8 @@ bool Host::SetupEncoder() {
         NSMutableDictionary* lowLatency = [specification mutableCopy];
         lowLatency[(__bridge NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
         lowLatencyActive = !lowLatencyFallback && open(lowLatency);
+        NSLog(@"[osmium-diag] encoder codec=%u lowLatencyRC=%d fallback=%d", static_cast<unsigned>(codec),
+            lowLatencyActive ? 1 : 0, lowLatencyFallback ? 1 : 0);
         return lowLatencyActive || open(specification.count ? specification : nil);
     };
     const bool wantHdr = profile.enableHdr != 0 && hostHdrEnabled && !hdrFallback;
@@ -1067,6 +1084,23 @@ void Host::OnSample(CMSampleBufferRef sample) {
         auto* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
         auto* status = (NSNumber*)info[SCStreamFrameInfoStatus];
         if (status && status.integerValue != SCFrameStatusComplete) return;
+    }
+    diagCap.fetch_add(1);
+    {
+        const int64_t capLag = DiagLagUs(CMSampleBufferGetPresentationTimeStamp(sample));
+        diagCapLagSum.fetch_add(capLag);
+        DiagMax(diagCapLagMax, capLag);
+    }
+    if (const auto nowMs = MobileTransport::NowMillis(); nowMs - diagLastLog >= 1000) {
+        const int out = diagOut.exchange(0), cap = diagCap.exchange(0), sent = diagSent.exchange(0);
+        NSLog(@"[osmium-diag] cap=%d enc=%d skip=%d out=%d enc_avg=%.1f enc_max=%.1f caplag_avg=%.1f caplag_max=%.1f "
+               "sendlag_avg=%.1f sendlag_max=%.1f %dx%d kbps=%d",
+            cap, diagEnc.exchange(0), diagSkip.exchange(0), out,
+            out ? diagLatSum.exchange(0) / 1000.0 / out : 0.0, diagLatMax.exchange(0) / 1000.0,
+            cap ? diagCapLagSum.exchange(0) / 1000.0 / cap : 0.0, diagCapLagMax.exchange(0) / 1000.0,
+            sent ? diagSendLagSum.exchange(0) / 1000.0 / sent : 0.0, diagSendLagMax.exchange(0) / 1000.0,
+            width, height, pathBitrate);
+        diagLastLog = nowMs;
     }
     CVPixelBufferRetain(image);
     if (lastImage) CVPixelBufferRelease(lastImage);
@@ -1163,7 +1197,10 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     const bool relay = route == static_cast<int>(TransportRoute::CloudRelay);
     if (relay != encoderUsesRelay) return; // Capture restarts with the new path's limits.
     // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is busy.
-    if (encodesInFlight.load() >= 1 && !forceKey.load()) return;
+    if (encodesInFlight.load() >= 1 && !forceKey.load()) {
+        diagSkip.fetch_add(1);
+        return;
+    }
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0))
         pts = CMTIME_IS_VALID(lastPts) ? CMTimeAdd(lastPts, CMTimeMake(1, fps)) : CMTimeMake(0, fps);
     lastPts = pts;
@@ -1213,8 +1250,9 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     }
     NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
     encodesInFlight.fetch_add(1);
-    if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
-            (__bridge CFDictionaryRef)options, nullptr, nullptr) != noErr) {
+    diagEnc.fetch_add(1);
+    if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps), (__bridge CFDictionaryRef)options,
+            reinterpret_cast<void*>(static_cast<uintptr_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)), nullptr) != noErr) {
         encodesInFlight.fetch_sub(1);
         status.store(-2);
         stop.store(true);
@@ -1304,6 +1342,12 @@ void Host::SendFrame(CMSampleBufferRef sample) {
         }
         if (!relay && i % 8 == 7 && i + 1 < chunks)
             std::this_thread::sleep_for(std::chrono::microseconds(350));
+    }
+    {
+        const int64_t sendLag = DiagLagUs(CMSampleBufferGetPresentationTimeStamp(sample));
+        diagSent.fetch_add(1);
+        diagSendLagSum.fetch_add(sendLag);
+        DiagMax(diagSendLagMax, sendLag);
     }
     int32_t starting = 0;
     status.compare_exchange_strong(starting, 1);
