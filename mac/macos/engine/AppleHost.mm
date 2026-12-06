@@ -526,7 +526,6 @@ struct Host {
     std::array<uint64_t, std::size(mouse)> lastClick{};
     std::array<CGPoint, std::size(mouse)> clickAt{};
     uint16_t lastAction = 0;
-    int wheelRemainderX = 0, wheelRemainderY = 0;
     uint64_t lastKeyRequest = 0;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     std::thread worker;
@@ -622,9 +621,10 @@ struct Host {
     void Key(uint16_t vk, bool down, bool extended = false);
     void Button(size_t i, bool down, CGPoint pos);
 
-    CGEventFlags HeldModifiers() const {
+    void Post(CGEventRef event, bool modifiers = true) const {
+        if (!event) return;
         CGEventFlags flags = 0;
-        for (int key : keys) {
+        if (modifiers) for (int key : keys) {
             switch (key) {
             case kVK_Shift: case kVK_RightShift: flags |= kCGEventFlagMaskShift; break;
             case kVK_Command: case kVK_RightCommand: flags |= kCGEventFlagMaskCommand; break;
@@ -633,12 +633,7 @@ struct Host {
             default: break;
             }
         }
-        return flags;
-    }
-
-    void Post(CGEventRef event, bool modifiers = true) const {
-        if (!event) return;
-        CGEventSetFlags(event, modifiers ? HeldModifiers() : 0);
+        CGEventSetFlags(event, flags);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
         // The lock screen's password field ignores session-level events; inject at the HID level there.
         CGEventPost(screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
@@ -1612,21 +1607,8 @@ void Host::Process(const std::vector<uint8_t>& packet) {
         Button(static_cast<size_t>(btn->button) - 1, btn->isDown != 0, Cursor());
     } else if (type == Type::InputMouseWheel && len == sizeof(proto::InputMouseWheelPayload)) {
         auto* wheel = reinterpret_cast<const proto::InputMouseWheelPayload*>(data);
-        // Deltas arrive in WHEEL_DELTA (120) units. Emit whole lines like a physical wheel and carry
-        // high-resolution remainders. Scroll events from the private event source are ignored, so use
-        // a default-source event, keep its own flags, and add the held modifiers.
-        wheelRemainderY += wheel->deltaY;
-        wheelRemainderX += wheel->deltaX;
-        const int lines = wheelRemainderY / 120, columns = wheelRemainderX / 120;
-        wheelRemainderY %= 120;
-        wheelRemainderX %= 120;
-        if (auto event = (lines || columns)
-                ? CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 2, lines, -columns) : nullptr) {
-            CGEventSetFlags(event, CGEventGetFlags(event) | HeldModifiers());
-            CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
-            CGEventPost(kCGHIDEventTap, event);
-            CFRelease(event);
-        }
+        Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 2,
+              static_cast<int>(wheel->deltaY) / 3, -static_cast<int>(wheel->deltaX) / 3));
     } else if (type == Type::InputUnicodeText && len <= sizeof(*hdr) + 4096) {
         NSString* text = [[NSString alloc] initWithBytes:data + sizeof(*hdr) length:len - sizeof(*hdr)
             encoding:NSUTF8StringEncoding];
