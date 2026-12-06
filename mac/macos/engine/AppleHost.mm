@@ -554,6 +554,7 @@ struct Host {
     uint32_t frame = 0;
     int width = 0, height = 0, fps = 0;
     std::atomic<int> bitrate{0};
+    std::atomic<int> encodesInFlight{0};
     bool encoderUsesRelay = false;
     int routeAtEncode = 0;
     int pathBitrate = 0;
@@ -941,6 +942,7 @@ void Host::ResetEncoder() {
             CFRelease(encoder);
             encoder = nullptr;
         }
+        encodesInFlight.store(0);
         if (lastImage) {
             CVPixelBufferRelease(lastImage);
             lastImage = nullptr;
@@ -998,7 +1000,9 @@ bool Host::SetupEncoder() {
     const auto create = [this, specification] {
         return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)specification, nullptr, nullptr,
             [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
-                if (result == noErr && sample) static_cast<Host*>(ctx)->SendFrame(sample);
+                auto* host = static_cast<Host*>(ctx);
+                host->encodesInFlight.fetch_sub(1);
+                if (result == noErr && sample) host->SendFrame(sample);
             }, this, &encoder) == noErr;
     };
     const bool wantHdr = profile.enableHdr != 0 && hostHdrEnabled && !hdrFallback;
@@ -1138,6 +1142,8 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     const int route = transport.GetRoute();
     const bool relay = route == static_cast<int>(TransportRoute::CloudRelay);
     if (relay != encoderUsesRelay) return; // Capture restarts with the new path's limits.
+    // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is behind.
+    if (encodesInFlight.load() >= 2 && !forceKey.load()) return;
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0))
         pts = CMTIME_IS_VALID(lastPts) ? CMTimeAdd(lastPts, CMTimeMake(1, fps)) : CMTimeMake(0, fps);
     lastPts = pts;
@@ -1186,8 +1192,10 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
         }
     }
     NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+    encodesInFlight.fetch_add(1);
     if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
             (__bridge CFDictionaryRef)options, nullptr, nullptr) != noErr) {
+        encodesInFlight.fetch_sub(1);
         status.store(-2);
         stop.store(true);
     }
