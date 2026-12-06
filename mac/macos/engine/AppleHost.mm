@@ -1022,7 +1022,9 @@ bool Host::SetupEncoder() {
         pathBitrate = std::min(pathBitrate, ceiling);
     }
     VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(pathBitrate * 1000));
-    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@2);
+    // A periodic keyframe is several times larger than a P-frame and shows up as a hitch every interval.
+    // On a direct path, recover from loss through VideoIdrRequest/VideoKeyChunkNack instead (0 = no limit).
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@(relay ? 2 : 0));
     if (wantHdr && codec == kCMVideoCodecType_HEVC &&
         VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel) == noErr) {
         VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020);
