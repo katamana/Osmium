@@ -5,10 +5,11 @@
 // 'flutter create' template.
 
 // The application's name. By default this is also the title of the Flutter window.
-PRODUCT_NAME = Osmium
+// dev 分支专用：开发版与官方版身份分开，隐私权限单独记录。不要合入上游。
+PRODUCT_NAME = Osmium Dev
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = com.osmium.osmiumMac
+PRODUCT_BUNDLE_IDENTIFIER = com.osmium.osmiumMac.dev
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 com.osmium. All rights reserved.
