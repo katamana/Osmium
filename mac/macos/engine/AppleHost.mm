@@ -557,6 +557,7 @@ struct Host {
     int width = 0, height = 0, fps = 0;
     std::atomic<int> bitrate{0};
     std::atomic<int> encodesInFlight{0};
+    std::atomic<int> diagMaxInFlight{1}; // [osmium-diag] osmiumDiagMaxInFlight
     std::atomic<int> emptyOutputs{0};
     // [osmium-diag] temporary counters, dev branch only.
     std::atomic<int> diagCap{0}, diagEnc{0}, diagSkip{0}, diagOut{0}, diagSent{0};
@@ -845,8 +846,11 @@ void Host::RunCapture() {
         const NSInteger diagPct = [[NSUserDefaults standardUserDefaults] integerForKey:@"osmiumDiagIntervalPct"];
         config.minimumFrameInterval = CMTimeMake(static_cast<int64_t>(diagPct > 0 ? diagPct : 90), fps * 100);
         config.queueDepth = diagDepth > 0 ? diagDepth : 8;
-        NSLog(@"[osmium-diag] capture queueDepth=%ld intervalPct=%ld fps=%d %dx%d", static_cast<long>(config.queueDepth),
-            static_cast<long>(diagPct > 0 ? diagPct : 90), fps, width, height);
+        const NSInteger diagInFlight = [[NSUserDefaults standardUserDefaults] integerForKey:@"osmiumDiagMaxInFlight"];
+        diagMaxInFlight.store(diagInFlight > 0 ? static_cast<int>(diagInFlight) : 1);
+        NSLog(@"[osmium-diag] capture queueDepth=%ld intervalPct=%ld maxInFlight=%d fps=%d %dx%d",
+            static_cast<long>(config.queueDepth), static_cast<long>(diagPct > 0 ? diagPct : 90), diagMaxInFlight.load(),
+            fps, width, height);
         config.showsCursor = showCursor;
         if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [OsmiumCaptureOutput new];
@@ -1216,7 +1220,7 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     const bool relay = route == static_cast<int>(TransportRoute::CloudRelay);
     if (relay != encoderUsesRelay) return; // Capture restarts with the new path's limits.
     // Frames queued inside VideoToolbox only add latency; drop captures while the encoder is busy.
-    if (encodesInFlight.load() >= 1 && !forceKey.load()) {
+    if (encodesInFlight.load() >= diagMaxInFlight.load() && !forceKey.load()) {
         diagSkip.fetch_add(1);
         return;
     }
