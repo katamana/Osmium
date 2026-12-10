@@ -11,6 +11,7 @@
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <mach/mach_time.h> // [osmium-diag]
 #include <mbedtls/platform_util.h>
 #include "AndroidAudioEngine.h"
 #include "MobileTransport.h"
@@ -727,8 +728,49 @@ struct Host {
     CMTime lastPts = kCMTimeInvalid;
     CMTime pendingPts = kCMTimeInvalid;
     bool hasPendingFrame = false; // sample queue only
-    static constexpr int maxEncodesInFlight = 2;
+    // [osmium-diag] read from defaults per capture session (upstream: static constexpr int = 2).
+    std::atomic<int> maxEncodesInFlight{2};
     std::atomic<int> encodesInFlight{0};
+    // [osmium-diag] temporary per-second capture/encode/send statistics, dev branch only.
+    struct DiagFrame {
+        uint64_t encodeStartUs = 0;
+        uint64_t displayMach = 0;
+    };
+    std::atomic<int> diagCap{0}, diagEnc{0}, diagDrop{0}, diagOut{0};
+    std::atomic<int64_t> diagCapLagSum{0}, diagCapLagMax{0}, diagEncSum{0}, diagEncMax{0}, diagSentSum{0}, diagSentMax{0};
+    std::atomic<uint64_t> diagLastLogMs{0};
+    uint64_t diagDisplayMach = 0; // sample queue only: SCK display time of lastImage
+    static int64_t DiagMachUs(uint64_t mach) {
+        static const mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
+        return static_cast<int64_t>(mach * tb.numer / tb.denom / 1000);
+    }
+    static void DiagMax(std::atomic<int64_t>& slot, int64_t v) {
+        for (int64_t m = slot.load(); v > m && !slot.compare_exchange_weak(m, v);) {}
+    }
+    void DiagFrameDone(const DiagFrame* d, uint64_t callbackUs, bool sent) {
+        if (d) {
+            const int64_t enc = static_cast<int64_t>(callbackUs - d->encodeStartUs);
+            diagEncSum.fetch_add(enc);
+            DiagMax(diagEncMax, enc);
+            if (sent && d->displayMach) {
+                const int64_t lag = DiagMachUs(mach_absolute_time()) - DiagMachUs(d->displayMach);
+                diagSentSum.fetch_add(lag);
+                DiagMax(diagSentMax, lag);
+            }
+        }
+        if (sent) diagOut.fetch_add(1);
+        const uint64_t nowMs = MobileTransport::NowMillis();
+        uint64_t last = diagLastLogMs.load();
+        if (nowMs - last < 1000 || !diagLastLogMs.compare_exchange_strong(last, nowMs)) return;
+        const int cap = diagCap.exchange(0), enc = diagEnc.exchange(0), out = diagOut.exchange(0);
+        NSLog(@"[osmium-diag] cap=%d enc=%d drop=%d out=%d enc_avg=%.1f enc_max=%.1f caplag_avg=%.1f caplag_max=%.1f "
+               "sent_avg=%.1f sent_max=%.1f %dx%d kbps=%d inflight=%d",
+            cap, enc, diagDrop.exchange(0), out,
+            enc ? diagEncSum.exchange(0) / 1000.0 / enc : 0.0, diagEncMax.exchange(0) / 1000.0,
+            cap ? diagCapLagSum.exchange(0) / 1000.0 / cap : 0.0, diagCapLagMax.exchange(0) / 1000.0,
+            out ? diagSentSum.exchange(0) / 1000.0 / out : 0.0, diagSentMax.exchange(0) / 1000.0,
+            width, height, pathBitrate, maxEncodesInFlight.load());
+    }
     std::atomic<int> emptyOutputs{0};
     std::atomic<bool> pendingEncode{false};
     std::atomic<bool> encoderClosing{false};
@@ -1149,9 +1191,18 @@ CaptureResult Host::RunCapture(uint64_t& recoveryDeadline) {
         } else {
             config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         }
-        config.minimumFrameInterval = CMTimeMake(1, fps);
+        // [osmium-diag] capture_cfg.sh writes these; 0 or unset keeps the upstream value.
+        auto* diagDefaults = [NSUserDefaults standardUserDefaults];
+        const NSInteger diagInFlight = [diagDefaults integerForKey:@"osmiumDiagMaxInFlight"];
+        const NSInteger diagDepth = [diagDefaults integerForKey:@"osmiumDiagQueueDepth"];
+        const NSInteger diagPct = [diagDefaults integerForKey:@"osmiumDiagIntervalPct"];
+        maxEncodesInFlight.store(diagInFlight > 0 ? static_cast<int>(diagInFlight) : 2);
+        config.minimumFrameInterval = CMTimeMake(diagPct > 0 ? diagPct : 100, fps * 100);
         // Up to maxEncodesInFlight (2) surfaces in VideoToolbox + 1 latest in lastImage + 1 free for WindowServer.
-        config.queueDepth = maxEncodesInFlight + 2;
+        config.queueDepth = diagDepth > 0 ? diagDepth : maxEncodesInFlight + 2;
+        NSLog(@"[osmium-diag] capture queueDepth=%ld intervalPct=%ld maxInFlight=%d fps=%d",
+            static_cast<long>(config.queueDepth), static_cast<long>(diagPct > 0 ? diagPct : 100),
+            maxEncodesInFlight.load(), fps);
         config.showsCursor = showCursor && !paired;
         if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [OsmiumCaptureOutput new];
@@ -1468,16 +1519,18 @@ bool Host::SetupEncoder() {
         const auto openConfigured = [&](NSDictionary* spec, bool useHdr) {
             const auto result = VTCompressionSessionCreate(nullptr, candidate.width, candidate.height, format,
                 (__bridge CFDictionaryRef)spec, nullptr, nullptr,
-                [](void* ctx, void*, OSStatus status, VTEncodeInfoFlags, CMSampleBufferRef sample) {
+                [](void* ctx, void* refcon, OSStatus status, VTEncodeInfoFlags, CMSampleBufferRef sample) {
                     auto* host = static_cast<Host*>(ctx);
+                    std::unique_ptr<DiagFrame> diag(static_cast<DiagFrame*>(refcon)); // [osmium-diag]
+                    const uint64_t diagCallbackUs = MobileTransport::NowMicros();
                     host->encodesInFlight.fetch_sub(1, std::memory_order_seq_cst);
                     if (!host->encoderClosing.load(std::memory_order_seq_cst) &&
                         host->pendingEncode.exchange(false, std::memory_order_seq_cst)) {
                         dispatch_async(host->samples, ^{
                             if (!host->encoder || !host->hasPendingFrame || !host->lastImage || host->Stopping()) return;
-                            if (host->encodesInFlight.load(std::memory_order_seq_cst) >= Host::maxEncodesInFlight) {
+                            if (host->encodesInFlight.load(std::memory_order_seq_cst) >= host->maxEncodesInFlight) {
                                 host->pendingEncode.store(true, std::memory_order_seq_cst);
-                                if (host->encodesInFlight.load(std::memory_order_seq_cst) >= Host::maxEncodesInFlight) return;
+                                if (host->encodesInFlight.load(std::memory_order_seq_cst) >= host->maxEncodesInFlight) return;
                                 host->pendingEncode.store(false, std::memory_order_seq_cst);
                             }
                             host->hasPendingFrame = false;
@@ -1487,8 +1540,10 @@ bool Host::SetupEncoder() {
                     if (status == noErr && sample) {
                         host->emptyOutputs.store(0, std::memory_order_relaxed);
                         host->SendFrame(sample);
+                        host->DiagFrameDone(diag.get(), diagCallbackUs, true);
                     } else {
                         host->emptyOutputs.fetch_add(1, std::memory_order_relaxed);
+                        host->DiagFrameDone(diag.get(), diagCallbackUs, false);
                     }
                 }, this, &encoder);
             if (result != noErr) return false;
@@ -1560,9 +1615,11 @@ bool Host::CanStreamDesktopPair() const {
 void Host::OnSample(CMSampleBufferRef sample) {
     if (Stopping() || !CMSampleBufferIsValid(sample)) return;
     auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    uint64_t diagDisplay = 0; // [osmium-diag]
     if (attachments && CFArrayGetCount(attachments)) {
         auto* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
         auto* status = (NSNumber*)info[SCStreamFrameInfoStatus];
+        diagDisplay = [(NSNumber*)info[SCStreamFrameInfoDisplayTime] unsignedLongLongValue];
         if (status && status.integerValue != SCFrameStatusComplete) {
             if (config.fixedFrameRate && status.integerValue != SCFrameStatusIdle && lastImage) {
                 CVPixelBufferRelease(lastImage);
@@ -1584,6 +1641,14 @@ void Host::OnSample(CMSampleBufferRef sample) {
             return;
         }
     }
+    // [osmium-diag] display -> delivered to the host, measured on the SCK display clock.
+    diagCap.fetch_add(1);
+    if (diagDisplay) {
+        const int64_t lag = DiagMachUs(mach_absolute_time()) - DiagMachUs(diagDisplay);
+        diagCapLagSum.fetch_add(lag);
+        DiagMax(diagCapLagMax, lag);
+    }
+    diagDisplayMach = diagDisplay;
     AcceptVideoFrame(image, CMSampleBufferGetPresentationTimeStamp(sample));
 }
 
@@ -1658,6 +1723,7 @@ void Host::AcceptVideoFrame(CVPixelBufferRef image, CMTime pts) {
     // Keep at most maxEncodesInFlight frames inside VideoToolbox; coalesce newer captures into lastImage.
     if (encodesInFlight.load(std::memory_order_seq_cst) >= maxEncodesInFlight &&
         !forceKey.load(std::memory_order_relaxed)) {
+        if (hasPendingFrame) diagDrop.fetch_add(1); // [osmium-diag] an unencoded capture was replaced
         hasPendingFrame = true;
         pendingPts = pts;
         pendingEncode.store(true, std::memory_order_seq_cst);
@@ -1827,8 +1893,11 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     }
     NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
     encodesInFlight.fetch_add(1, std::memory_order_seq_cst);
+    auto* diag = new DiagFrame{MobileTransport::NowMicros(), diagDisplayMach}; // [osmium-diag]
+    diagEnc.fetch_add(1);
     if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
-            (__bridge CFDictionaryRef)options, nullptr, nullptr) != noErr) {
+            (__bridge CFDictionaryRef)options, diag, nullptr) != noErr) {
+        delete diag;
         encodesInFlight.fetch_sub(1, std::memory_order_seq_cst);
         if (hdrActive) {
             emptyOutputs.store(8, std::memory_order_relaxed);
