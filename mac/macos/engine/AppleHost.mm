@@ -735,11 +735,15 @@ struct Host {
     struct DiagFrame {
         uint64_t encodeStartUs = 0;
         uint64_t displayMach = 0;
+        uint64_t deliverMach = 0;
+        uint64_t encodeStartMach = 0;
     };
     std::atomic<int> diagCap{0}, diagEnc{0}, diagDrop{0}, diagOut{0};
     std::atomic<int64_t> diagCapLagSum{0}, diagCapLagMax{0}, diagEncSum{0}, diagEncMax{0}, diagSentSum{0}, diagSentMax{0};
     std::atomic<uint64_t> diagLastLogMs{0};
     uint64_t diagDisplayMach = 0; // sample queue only: SCK display time of lastImage
+    uint64_t diagDeliverMach = 0; // sample queue only: when SCK delivered lastImage
+    std::atomic<uint64_t> diagLastSentMach{0};
     static int64_t DiagMachUs(uint64_t mach) {
         static const mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
         return static_cast<int64_t>(mach * tb.numer / tb.denom / 1000);
@@ -752,6 +756,15 @@ struct Host {
             const int64_t enc = static_cast<int64_t>(callbackUs - d->encodeStartUs);
             diagEncSum.fetch_add(enc);
             DiagMax(diagEncMax, enc);
+            if (sent) {
+                // [osmium-diag] per-frame mach timestamps (us) for sparse frames; the closed-loop latency test joins them with the target's present time.
+                const uint64_t nowMach = mach_absolute_time();
+                const uint64_t prevMach = diagLastSentMach.exchange(nowMach);
+                if (DiagMachUs(nowMach) - DiagMachUs(prevMach) > 50000) {
+                    NSLog(@"[osmium-diag] frame display=%lld deliver=%lld encstart=%lld sent=%lld",
+                        DiagMachUs(d->displayMach), DiagMachUs(d->deliverMach), DiagMachUs(d->encodeStartMach), DiagMachUs(nowMach));
+                }
+            }
             if (sent && d->displayMach) {
                 const int64_t lag = DiagMachUs(mach_absolute_time()) - DiagMachUs(d->displayMach);
                 diagSentSum.fetch_add(lag);
@@ -1649,6 +1662,7 @@ void Host::OnSample(CMSampleBufferRef sample) {
         DiagMax(diagCapLagMax, lag);
     }
     diagDisplayMach = diagDisplay;
+    diagDeliverMach = mach_absolute_time();
     AcceptVideoFrame(image, CMSampleBufferGetPresentationTimeStamp(sample));
 }
 
@@ -1893,7 +1907,7 @@ void Host::Encode(CVPixelBufferRef image, CMTime pts) {
     }
     NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
     encodesInFlight.fetch_add(1, std::memory_order_seq_cst);
-    auto* diag = new DiagFrame{MobileTransport::NowMicros(), diagDisplayMach}; // [osmium-diag]
+    auto* diag = new DiagFrame{MobileTransport::NowMicros(), diagDisplayMach, diagDeliverMach, mach_absolute_time()}; // [osmium-diag]
     diagEnc.fetch_add(1);
     if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
             (__bridge CFDictionaryRef)options, diag, nullptr) != noErr) {
